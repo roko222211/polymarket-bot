@@ -1,170 +1,336 @@
+#!/usr/bin/env python3
+"""
+Car Import Profit Finder
+
+Finds cheap cars on mobile.de (Germany) that can be imported to Croatia
+and resold at a profit after all taxes, transport, and fees.
+
+Usage:
+    python main.py              # Run a single scan
+    python main.py --watch      # Run continuously (every 30 min)
+    python main.py --calc       # Interactive PPMV calculator
+    python main.py --dry-run    # Analyze without fetching live data (use cached)
+"""
+
+import argparse
+import json
+import logging
+import signal
+import sys
 import time
-from datetime import datetime, timezone
-from market_data import MarketDataFetcher
-from order_manager import OrderManager
-from inventory_manager import InventoryManager
+from datetime import datetime
+from pathlib import Path
+
 import config
+from alerter import send_alerts, save_deals_json
+from mobile_de import search_mobile_de
+from models import CarListing, Deal
+from njuskalo import get_croatian_market_prices
+from ppmv_calculator import calculate_ppmv
+from profit_analyzer import find_profitable_deals
+
+# Logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("car-import-finder")
+
+# Graceful shutdown
+shutdown_requested = False
 
 
-def calculate_order_prices(midpoint_up, midpoint_down, inventory_status):
-    """Izračunaj bid/ask cijene s obzirom na inventory disbalans"""
-    spread = config.TARGET_SPREAD
-    
-    # Ako imamo previše UP tokena, smanji ask za UP (rasprodaja)
-    if inventory_status['up_ratio'] > 0.5 + config.MAX_INVENTORY_IMBALANCE:
-        up_spread_adjust = -0.005
-        down_spread_adjust = 0.005
-    elif inventory_status['down_ratio'] > 0.5 + config.MAX_INVENTORY_IMBALANCE:
-        up_spread_adjust = 0.005
-        down_spread_adjust = -0.005
-    else:
-        up_spread_adjust = down_spread_adjust = 0
-    
-    up_bid = midpoint_up - (spread/2) + up_spread_adjust
-    up_ask = midpoint_up + (spread/2) + up_spread_adjust
-    down_bid = midpoint_down - (spread/2) + down_spread_adjust
-    down_ask = midpoint_down + (spread/2) + down_spread_adjust
-    
-    return {
-        'up_bid': max(0.01, up_bid),
-        'up_ask': min(0.99, up_ask),
-        'down_bid': max(0.01, down_bid),
-        'down_ask': min(0.99, down_ask)
-    }
+def signal_handler(sig, frame):
+    global shutdown_requested
+    print("\n\nShutdown requested. Finishing current scan...")
+    shutdown_requested = True
+
+
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
+
+
+BANNER = r"""
+   ___           ___                       _     _____ _           _
+  / __\__ _ _ __/  _\_ __ ___  _ __   ___ | |_  / ___(_)_ __   __| | ___ _ __
+ / /  / _` | '__\ \| '_ ` _ \| '_ \ / _ \| __|| |   | | '_ \ / _` |/ _ \ '__|
+/ /__| (_| | |  _\ \ | | | | | |_) | (_) | |  | |___| | | | | (_| |  __/ |
+\____/\__,_|_|  \__/_| |_| |_| .__/ \___/|_|   \____|_|_| |_|\__,_|\___|_|
+                              |_|
+  DE → HR Car Import Profit Finder
+  Focus: VW Golf | VW T-Roc
+"""
+
+
+def run_scan(fetch_live: bool = True) -> list[Deal]:
+    """Run a complete scan: search DE → analyze → find deals → alert."""
+
+    print(f"\n{'=' * 70}")
+    print(f"  SCAN STARTED: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  Min profit threshold: {config.MIN_PROFIT_EUR:,.0f} EUR")
+    print(f"{'=' * 70}")
+
+    all_de_listings: list[CarListing] = []
+
+    # Step 1: Search mobile.de for each target
+    for target in config.SEARCH_TARGETS:
+        display = target.get("display", f"{target['make']} {target['model']}")
+        print(f"\n  Searching mobile.de for {display}...")
+
+        if fetch_live:
+            listings = search_mobile_de(target)
+        else:
+            listings = _load_cached_listings(target)
+
+        if listings:
+            print(f"  Found {len(listings)} listings for {display}")
+            # Quick stats
+            prices = [l.price_eur for l in listings]
+            print(
+                f"  Price range: {min(prices):,.0f} - {max(prices):,.0f} EUR "
+                f"(avg: {sum(prices) / len(prices):,.0f} EUR)"
+            )
+        else:
+            print(f"  No listings found for {display}")
+
+        all_de_listings.extend(listings)
+
+        if shutdown_requested:
+            return []
+
+    if not all_de_listings:
+        print("\n  No listings found on mobile.de. Check your configuration.")
+        return []
+
+    print(f"\n  Total mobile.de listings: {len(all_de_listings)}")
+
+    # Cache listings for dry-run mode
+    _cache_listings(all_de_listings)
+
+    # Step 2: Analyze deals
+    print(f"\n  Analyzing deals (fetching Croatian market prices)...")
+    profitable_deals = find_profitable_deals(
+        all_de_listings,
+        min_profit=config.MIN_PROFIT_EUR,
+        fetch_comparables=fetch_live,
+    )
+
+    # Step 3: Send alerts
+    send_alerts(profitable_deals)
+
+    return profitable_deals
+
+
+def run_ppmv_calculator():
+    """Interactive PPMV tax calculator."""
+    print("\n" + "=" * 50)
+    print("  PPMV Calculator (Croatian Import Tax)")
+    print("=" * 50)
+
+    while True:
+        try:
+            print("\nEnter vehicle details (or 'q' to quit):")
+            price_str = input("  Purchase price (EUR): ").strip()
+            if price_str.lower() == "q":
+                break
+            price = float(price_str.replace(",", "").replace(".", ""))
+
+            co2 = int(input("  CO2 emissions (g/km): ").strip())
+
+            age_months_str = input("  Vehicle age (months): ").strip()
+            age_months = int(age_months_str)
+
+            year_str = input("  First registration year [2021]: ").strip()
+            reg_year = int(year_str) if year_str else 2021
+
+            ppmv = calculate_ppmv(price, co2, age_months, reg_year)
+
+            total_import = (
+                price
+                + ppmv
+                + config.TRANSPORT_COST_BASE
+                + config.TRANSIT_PLATES_COST
+                + config.TECHNICAL_INSPECTION_COST
+                + config.REGISTRATION_FEES
+                + config.CLEANING_PREP_COST
+                + config.INSURANCE_FIRST_YEAR
+            )
+
+            print(f"\n  Results:")
+            print(f"  {'─' * 40}")
+            print(f"  Purchase price:       {price:>10,.2f} EUR")
+            print(f"  PPMV tax:             {ppmv:>10,.2f} EUR")
+            print(f"  Transport:            {config.TRANSPORT_COST_BASE:>10,.2f} EUR")
+            print(f"  Transit plates:       {config.TRANSIT_PLATES_COST:>10,.2f} EUR")
+            print(f"  Tech inspection:      {config.TECHNICAL_INSPECTION_COST:>10,.2f} EUR")
+            print(f"  Registration:         {config.REGISTRATION_FEES:>10,.2f} EUR")
+            print(f"  Cleaning/prep:        {config.CLEANING_PREP_COST:>10,.2f} EUR")
+            print(f"  Insurance:            {config.INSURANCE_FIRST_YEAR:>10,.2f} EUR")
+            print(f"  {'─' * 40}")
+            print(f"  TOTAL LANDED COST:    {total_import:>10,.2f} EUR")
+            print(f"  Overhead over price:  {total_import - price:>10,.2f} EUR")
+
+            target = total_import + config.MIN_PROFIT_EUR
+            print(f"\n  To make {config.MIN_PROFIT_EUR:,.0f} EUR profit,")
+            print(f"  sell in Croatia for:  {target:>10,.2f} EUR or more")
+
+        except ValueError as e:
+            print(f"  Invalid input: {e}")
+        except KeyboardInterrupt:
+            break
+
+    print("\nBye!")
+
+
+def _cache_listings(listings: list[CarListing]) -> None:
+    """Cache listings to JSON for dry-run mode."""
+    filepath = config.DATA_DIR / "cached_listings.json"
+    data = []
+    for l in listings:
+        data.append(
+            {
+                "source": l.source,
+                "title": l.title,
+                "make": l.make,
+                "model": l.model,
+                "price_eur": l.price_eur,
+                "year": l.year,
+                "mileage_km": l.mileage_km,
+                "fuel_type": l.fuel_type,
+                "power_kw": l.power_kw,
+                "co2_gkm": l.co2_gkm,
+                "engine_cc": l.engine_cc,
+                "transmission": l.transmission,
+                "first_registration": str(l.first_registration) if l.first_registration else None,
+                "url": l.url,
+                "listing_id": l.listing_id,
+                "seller_type": l.seller_type,
+                "location": l.location,
+            }
+        )
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+
+def _load_cached_listings(target: dict) -> list[CarListing]:
+    """Load cached listings for dry-run mode."""
+    filepath = config.DATA_DIR / "cached_listings.json"
+    if not filepath.exists():
+        return []
+
+    with open(filepath, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    listings = []
+    for item in data:
+        if item["make"] == target["make"] and item["model"] == target["model"]:
+            listings.append(
+                CarListing(
+                    source=item["source"],
+                    title=item["title"],
+                    make=item["make"],
+                    model=item["model"],
+                    price_eur=item["price_eur"],
+                    year=item["year"],
+                    mileage_km=item["mileage_km"],
+                    fuel_type=item["fuel_type"],
+                    power_kw=item["power_kw"],
+                    co2_gkm=item.get("co2_gkm"),
+                    engine_cc=item.get("engine_cc"),
+                    transmission=item.get("transmission", "manual"),
+                    url=item.get("url"),
+                    listing_id=item.get("listing_id"),
+                    seller_type=item.get("seller_type", "dealer"),
+                    location=item.get("location"),
+                )
+            )
+    return listings
 
 
 def main():
-    print("=" * 70)
-    print("🤖 Polymarket Market Making Bot Started")
-    print("=" * 70)
-    print(f"Mode: {'🧪 DRY RUN (Simulation)' if config.DRY_RUN else '💰 LIVE TRADING'}")
-    print(f"Initial Capital: ${config.INITIAL_SPLIT_AMOUNT}")
-    print(f"Target Spread: {config.TARGET_SPREAD*100}%")
-    print(f"Order Size: ${config.ORDER_SIZE}")
-    print("=" * 70)
-    
-    fetcher = MarketDataFetcher()
-    order_mgr = OrderManager(dry_run=config.DRY_RUN)
-    inventory = InventoryManager(initial_usdc=config.INITIAL_SPLIT_AMOUNT)
-    
-    current_market = None
-    iteration = 0
-    
-    while True:
-        try:
-            iteration += 1
-            print(f"\n{'='*70}")
-            print(f"🔄 Iteration #{iteration} | {datetime.now().strftime('%H:%M:%S')}")
-            print(f"{'='*70}")
-            
-            # 1. Pronađi aktivno tržište
-            if not current_market or iteration % 3 == 0:
-                print("\n🔍 Searching for active BTC 15-min markets...")
-                markets = fetcher.get_active_btc_15min_markets()
-                
-                if not markets:
-                    print("⏳ No active markets. Waiting...")
-                    time.sleep(30)
-                    continue
-                
-                current_market = markets[0]
-                print(f"✅ Selected: {current_market['question']}")
-            
-            # 2. Napravi početni split (samo jednom)
-            if not inventory.split_done:
-                print(f"\n{'='*70}")
-                inventory.split_position(config.INITIAL_SPLIT_AMOUNT)
-                print(f"{'='*70}")
-            
-            # 3. Dohvati PRAVE cijene iz CLOB order book-a
-            token_ids = current_market['clobTokenIds']
-            if not token_ids or len(token_ids) < 2:
-                print("⚠️  No token IDs available, waiting...")
-                time.sleep(30)
-                continue
+    parser = argparse.ArgumentParser(
+        description="Car Import Profit Finder - DE → HR",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python main.py                  # Run single scan
+  python main.py --watch          # Run continuously every 30 min
+  python main.py --calc           # Interactive PPMV calculator
+  python main.py --dry-run        # Use cached data (no web requests)
+  python main.py --min-profit 2000  # Set custom profit threshold
+        """,
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Run continuously at the configured interval",
+    )
+    parser.add_argument(
+        "--calc",
+        action="store_true",
+        help="Interactive PPMV tax calculator mode",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Use cached listings instead of fetching live data",
+    )
+    parser.add_argument(
+        "--min-profit",
+        type=float,
+        help=f"Minimum profit threshold in EUR (default: {config.MIN_PROFIT_EUR})",
+    )
+    parser.add_argument(
+        "--json-output",
+        type=str,
+        help="Path to save results as JSON",
+    )
 
-            token_id_up = token_ids[0]
-            token_id_down = token_ids[1]
+    args = parser.parse_args()
 
-            print(f"\n📡 Fetching real-time prices from CLOB...")
+    print(BANNER)
 
-            # DEBUG: Isprintaj sirovi order book SAMO PRVI PUT
-            if config.DEBUG and iteration == 1:
-                print("\n" + "="*70)
-                print("DEBUG MODE: Inspecting raw order book data")
-                print("="*70)
-                fetcher.debug_order_book(token_id_up)
-                fetcher.debug_order_book(token_id_down)
-                print("="*70 + "\n")
+    if args.min_profit:
+        config.MIN_PROFIT_EUR = args.min_profit
 
-            prices_data = fetcher.get_real_prices(token_id_up, token_id_down)
+    # PPMV calculator mode
+    if args.calc:
+        run_ppmv_calculator()
+        return
 
-            midpoint_up = prices_data['up_mid']
-            midpoint_down = prices_data['down_mid']
+    # Single scan or watch mode
+    if args.watch:
+        print(f"  Watch mode: scanning every {config.SCAN_INTERVAL_MINUTES} minutes")
+        print(f"  Press Ctrl+C to stop\n")
 
-            if midpoint_up is None or midpoint_down is None:
-                print("⚠️  Order book is empty. Skipping this iteration...")
-                time.sleep(30)
-                continue
+        scan_count = 0
+        while not shutdown_requested:
+            scan_count += 1
+            print(f"\n  --- Scan #{scan_count} ---")
+            deals = run_scan(fetch_live=not args.dry_run)
 
-            print(f"\n📊 Market Prices (REAL from Order Book):")
-            print(f"   UP:   Bid ${prices_data['up_bid']:.4f} | Ask ${prices_data['up_ask']:.4f} | Mid ${midpoint_up:.4f}")
-            print(f"   DOWN: Bid ${prices_data['down_bid']:.4f} | Ask ${prices_data['down_ask']:.4f} | Mid ${midpoint_down:.4f}")
-            print(f"   Market Spread: UP {prices_data['market_spread_up']:.4f} | DOWN {prices_data['market_spread_down']:.4f}")
-            
-            # 4. Provjeri inventory status
-            inv_status = inventory.get_inventory_status()
-            print(f"\n💼 Inventory Status:")
-            print(f"   USDC: ${inv_status['usdc']:.2f}")
-            print(f"   UP tokens:   {inv_status['up_tokens']:.2f} ({inv_status['up_ratio']*100:.1f}%)")
-            print(f"   DOWN tokens: {inv_status['down_tokens']:.2f} ({inv_status['down_ratio']*100:.1f}%)")
-            print(f"   Balanced: {'✅ Yes' if inv_status['is_balanced'] else '⚠️  No - Rebalancing needed'}")
-            
-            # 5. Otkaži stare narudžbe
-            if iteration > 1:
-                order_mgr.cancel_all_orders()
-            
-            # 6. Izračunaj nove cijene za naše narudžbe
-            our_prices = calculate_order_prices(midpoint_up, midpoint_down, inv_status)
-            
-            print(f"\n📝 Placing Market Making Orders:")
-            order_mgr.place_limit_order(token_id_up, "BUY", our_prices['up_bid'], config.ORDER_SIZE, "UP")
-            order_mgr.place_limit_order(token_id_up, "SELL", our_prices['up_ask'], config.ORDER_SIZE, "UP")
-            order_mgr.place_limit_order(token_id_down, "BUY", our_prices['down_bid'], config.ORDER_SIZE, "DOWN")
-            order_mgr.place_limit_order(token_id_down, "SELL", our_prices['down_ask'], config.ORDER_SIZE, "DOWN")
-            
-            # 7. Simuliraj fills
-            filled = order_mgr.simulate_fills(midpoint_up, midpoint_down)
-            
-            # 8. Izračunaj P&L
-            pnl = inventory.calculate_pnl(midpoint_up, midpoint_down)
-            print(f"\n💰 P&L Summary:")
-            print(f"   Portfolio Value: ${pnl['inventory_value']:.2f}")
-            print(f"   P&L: ${pnl['pnl']:+.2f} ({pnl['pnl_percent']:+.2f}%)")
-            
-            # 9. Čekaj prije sljedeće iteracije
-            print(f"\n⏸️  Waiting {config.REBALANCE_CHECK_INTERVAL}s before next iteration...")
-            time.sleep(config.REBALANCE_CHECK_INTERVAL)
-            
-        except KeyboardInterrupt:
-            print("\n" + "="*70)
-            print("🛑 Bot stopped by user")
-            print("="*70)
-            
-            final_pnl = inventory.calculate_pnl(midpoint_up, midpoint_down)
-            print(f"\n📊 FINAL SUMMARY:")
-            print(f"   Initial Capital: ${config.INITIAL_SPLIT_AMOUNT}")
-            print(f"   Final Value: ${final_pnl['inventory_value']:.2f}")
-            print(f"   Total P&L: ${final_pnl['pnl']:+.2f} ({final_pnl['pnl_percent']:+.2f}%)")
-            print(f"   Filled Orders: {len(order_mgr.filled_orders)}")
-            break
-            
-        except Exception as e:
-            print(f"❌ Error: {e}")
-            if config.DEBUG:
-                import traceback
-                traceback.print_exc()
-            time.sleep(10)
+            if args.json_output and deals:
+                save_deals_json(deals, Path(args.json_output))
+
+            if shutdown_requested:
+                break
+
+            next_scan = datetime.now().timestamp() + config.SCAN_INTERVAL_MINUTES * 60
+            while datetime.now().timestamp() < next_scan and not shutdown_requested:
+                remaining = int(next_scan - datetime.now().timestamp())
+                print(
+                    f"\r  Next scan in {remaining // 60}m {remaining % 60}s...  ",
+                    end="",
+                    flush=True,
+                )
+                time.sleep(5)
+
+        print("\n  Watcher stopped.")
+    else:
+        deals = run_scan(fetch_live=not args.dry_run)
+        if args.json_output and deals:
+            save_deals_json(deals, Path(args.json_output))
 
 
 if __name__ == "__main__":
